@@ -156,7 +156,7 @@ static void buf_read_cb(struct ltiny_ev_ctx *ctx, struct ltiny_ev *ev, uint32_t 
 
 	if (total_ret > 0 && ev_buf->read_cb) {
 		fflush(ev_buf->recv.fd);
-		ev_buf->read_cb(ctx, ev_buf, ev_buf->recv.data, ev_buf->recv.requested_size);
+		ev_buf->read_cb(ctx, ev_buf, ev_buf->recv.data, ev_buf->recv.requested_size - ev_buf->recv.transmitted_size);
 	} else if (ret < 0 && ev_buf->error_cb)
 		ev_buf->error_cb(ctx, ev_buf);
 }

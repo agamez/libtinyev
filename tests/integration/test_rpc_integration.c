@@ -8,6 +8,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,6 +111,20 @@ static void large_ans_handler(struct ltiny_ev_ctx *ctx, struct ltiny_ev_buf *ev_
     atomic_fetch_add(&ans_cb_count, 1);
     large_ans_seen = 1;
     large_ans_received_size = data_size;
+}
+
+/* Request handler for the split-frame regression test */
+static ssize_t split_req_handler(struct ltiny_ev_ctx *ctx, struct ltiny_ev_buf *ev_buf,
+                                 void *data, size_t data_size, void **response)
+{
+    (void)ctx;
+    (void)ev_buf;
+    atomic_fetch_add(&req_cb_count, 1);
+    last_request_size = data_size;
+    if (data && data_size <= sizeof(last_request_data))
+        memcpy(last_request_data, data, data_size);
+    *response = NULL;
+    return 0;
 }
 
 static void test_large_request_cleanup(void)
@@ -601,6 +616,86 @@ static void test_rpc_zero_size_data(void **state)
     close(fds[1]);
 }
 
+/* Integration: RPC request whose size line is split across two reads
+ *
+ * Regression test for buf_read_cb() handing the whole buffer size to the
+ * RPC state machine as `count`. When a read event ends mid-frame, the
+ * next event's `count` was inflated by the bytes already consumed, so the
+ * size line was accepted while the payload was still incomplete and the
+ * request callback received a truncated payload.
+ *
+ * The writes are separated by event-loop pumps, so the split is
+ * deterministic and does not depend on TCP segmentation timing. */
+static void test_rpc_split_size_line(void **state)
+{
+    (void)state;
+    int client_fd;
+    int server_fd = create_tcp_pair(&client_fd);
+    assert_true(server_fd >= 0);
+
+    int one = 1;
+    setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    atomic_store(&req_cb_count, 0);
+    last_request_size = 0;
+    memset(last_request_data, 0, sizeof(last_request_data));
+
+    struct ltiny_ev_ctx *ctx = ltiny_ev_ctx_new(NULL);
+    assert_non_null(ctx);
+
+    struct ltiny_ev_rpc_server *server = ltiny_ev_new_rpc_server();
+    assert_non_null(server);
+
+    ltiny_ev_rpc_server_register_req(server, "split", split_req_handler, NULL);
+    assert_non_null(ltiny_ev_new_rpc_event(ctx, server, server_fd,
+                                           close_cb_noop, NULL, NULL));
+
+    const char *payload = "hello world";
+    size_t payload_size = strlen(payload);
+    assert_int_equal(payload_size, 11);
+
+    /* First write ends right after the first digit of the "11\n" size line */
+    const char *part1 = "TINY_RPC_R\nsplit\n1";
+    assert_int_equal(write(client_fd, part1, strlen(part1)), (ssize_t)strlen(part1));
+
+    /* Let the receiver consume the partial frame */
+    int iter = 0;
+    while (iter < 100 && ltiny_ev_next_event(ctx) == 0) {
+        usleep(1000);
+        iter++;
+    }
+
+    /* Complete the size line and deliver only part of the payload */
+    const char *part2 = "1\nhello";
+    assert_int_equal(write(client_fd, part2, strlen(part2)), (ssize_t)strlen(part2));
+
+    iter = 0;
+    while (iter < 100 && ltiny_ev_next_event(ctx) == 0) {
+        usleep(1000);
+        iter++;
+    }
+
+    /* Deliver the rest of the payload */
+    size_t rest = payload_size - 5;
+    assert_int_equal(write(client_fd, payload + 5, rest), (ssize_t)rest);
+
+    iter = 0;
+    while (atomic_load(&req_cb_count) == 0 && iter < 100) {
+        ltiny_ev_next_event(ctx);
+        usleep(1000);
+        iter++;
+    }
+
+    assert_int_equal(atomic_load(&req_cb_count), 1);
+    assert_int_equal(last_request_size, payload_size);
+    assert_memory_equal(last_request_data, payload, payload_size);
+
+    ltiny_ev_ctx_del(ctx);
+    ltiny_ev_rpc_server_free(server);
+    close(server_fd);
+    close(client_fd);
+}
+
 /* Integration: RPC request with large data (> 64KB) via socketpair
  *
  * Send 200KB of data as an RPC request. The memstream in the recv
@@ -826,6 +921,7 @@ int main(void)
         cmocka_unit_test(test_rpc_close_on_disconnect),
         cmocka_unit_test(test_rpc_sync_msg_timeout),
         cmocka_unit_test(test_rpc_zero_size_data),
+        cmocka_unit_test(test_rpc_split_size_line),
         cmocka_unit_test(test_rpc_large_request),
         cmocka_unit_test(test_rpc_large_answer),
         cmocka_unit_test(test_rpc_sync_msg_connection_failure),
