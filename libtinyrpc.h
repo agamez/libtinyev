@@ -69,6 +69,11 @@ int ltiny_ev_rpc_send_msg(struct ltiny_ev_ctx *ctx, struct ltiny_ev_buf *ev_buf,
 
 /**
  * Sends a synchronous RPC request with the given data and data_size and waits for its response
+ *
+ * @return 0 on success, -ETIMEDOUT when no answer arrives within timeout_ms,
+ * -ECONNRESET when the peer closes the connection, -EIO on a transport error,
+ * -1 if the RPC event could not be created. On failure *response is NULL and
+ * *response_size is 0 (when the pointers are given).
  */
 int ltiny_ev_rpc_sync_msg(int fd, const char *call, void *data, size_t data_size, void **response, size_t *response_size, int timeout_ms);
 

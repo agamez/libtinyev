@@ -16,6 +16,8 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <errno.h>
+#include <pthread.h>
+#include <sys/time.h>
 #include <cmocka.h>
 
 #include "libtinyev.h"
@@ -197,6 +199,81 @@ static int create_tcp_pair(int *client_fd)
     return server_fd;
 }
 
+/* Peer used by the sync_msg tests: consumes a whole "sync" request frame and
+ * then either answers it with a raw RPC answer frame or closes its end. */
+struct sync_msg_peer {
+    int fd;
+    const char *answer;
+    size_t answer_size;
+    int close_after_request;
+    int answered;
+};
+
+static int read_full(int fd, char *buf, size_t size)
+{
+    size_t got = 0;
+
+    while (got < size) {
+        ssize_t r = read(fd, buf + got, size - got);
+        if (r <= 0)
+            return -1;
+        got += (size_t)r;
+    }
+
+    return 0;
+}
+
+/* Keeps the peer thread from blocking forever if the frame ever changes */
+static void set_recv_timeout(int fd, int ms)
+{
+    struct timeval tv = {
+        .tv_sec = ms / 1000,
+        .tv_usec = (ms % 1000) * 1000,
+    };
+
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
+/* No CMocka asserts here: they must not longjmp out of a non-main thread. */
+static void *sync_msg_peer_thread(void *arg)
+{
+    struct sync_msg_peer *peer = arg;
+    const size_t request_size = 5; /* "hello" */
+    char header[128];
+    char request[8];
+    int n = snprintf(header, sizeof(header), "TINY_RPC_R\nsync\n%zu\n", request_size);
+
+    if (n <= 0 || (size_t)n >= sizeof(header))
+        return NULL;
+
+    if (read_full(peer->fd, header, (size_t)n) < 0)
+        return NULL;
+
+    if (read_full(peer->fd, request, request_size) < 0)
+        return NULL;
+
+    if (peer->close_after_request) {
+        close(peer->fd);
+        peer->fd = -1;
+        return NULL;
+    }
+
+    char answer[128];
+    n = snprintf(answer, sizeof(answer), "TINY_RPC_A\nsync\n%zu\n", peer->answer_size);
+    if (n <= 0 || (size_t)n >= sizeof(answer))
+        return NULL;
+
+    if (write(peer->fd, answer, (size_t)n) != n)
+        return NULL;
+
+    if (write(peer->fd, peer->answer, peer->answer_size) != (ssize_t)peer->answer_size)
+        return NULL;
+
+    peer->answered = 1;
+
+    return NULL;
+}
+
 /* ── Tests ───────────────────────────────────────────────────── */
 
 /* Forward declarations for large data handlers (defined later) */
@@ -367,27 +444,128 @@ static void test_rpc_sync_msg_null_call(void **state)
     close(fds[1]);
 }
 
-/* Integration: RPC sync message — timeout */
+/* Integration: RPC sync message — timeout
+ *
+ * The peer stays open but never answers, so the only way out of the loop is
+ * the read timeout: ltiny_ev_rpc_sync_msg() must report -ETIMEDOUT instead
+ * of silently succeeding with an empty answer. */
 static void test_rpc_sync_msg_timeout(void **state)
 {
     (void)state;
     int fds[2];
     assert_int_equal(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
 
-    /* Don't set up a server on the other end — just close it */
-    close(fds[1]);
+    /* Deliberately poisoned outputs: a failure must reset them */
+    void *response = (void *)(intptr_t)0x1;
+    size_t resp_size = 42;
 
-    void *response = NULL;
-    size_t resp_size = 0;
+    /* 300ms is enough for the timerfd to fire reliably and keeps the test
+     * prompt */
+    int ret = ltiny_ev_rpc_sync_msg(fds[0], "noanswer", NULL, 0,
+                                    &response, &resp_size, 300);
 
-    /* Use 500ms timeout — enough for timerfd to reliably fire.
-     * ret <= 0 means the call failed (timeout or error). The library may
-     * return 0 on pure timeout or -1 if a close/error callback fires first. */
-    int ret = ltiny_ev_rpc_sync_msg(fds[0], "nonexistent", NULL, 0,
-                                     &response, &resp_size, 500);
-    assert_true(ret <= 0);
+    assert_int_equal(ret, -ETIMEDOUT);
+    assert_null(response);
+    assert_int_equal(resp_size, 0);
 
     close(fds[0]);
+    close(fds[1]);
+}
+
+/* Integration: RPC sync message — successful roundtrip
+ *
+ * A peer thread consumes the request and answers it, so the call must
+ * return 0 with the answer payload and size. */
+static void test_rpc_sync_msg_success(void **state)
+{
+    (void)state;
+    int fds[2];
+    assert_int_equal(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+
+    struct sync_msg_peer peer = {
+        .fd = fds[1],
+        .answer = "hello",
+        .answer_size = 5,
+        .close_after_request = 0,
+        .answered = 0,
+    };
+
+    set_recv_timeout(peer.fd, 2000);
+
+    pthread_t thread;
+    assert_int_equal(pthread_create(&thread, NULL, sync_msg_peer_thread, &peer), 0);
+
+    void *response = NULL;
+    size_t response_size = 0;
+    int ret = ltiny_ev_rpc_sync_msg(fds[0], "sync", (void *)"hello", 5,
+                                    &response, &response_size, 2000);
+
+    pthread_join(thread, NULL);
+
+    assert_true(peer.answered);
+    assert_int_equal(ret, 0);
+    assert_int_equal(response_size, 5);
+    assert_non_null(response);
+    assert_memory_equal(response, "hello", 5);
+
+    free(response);
+    close(fds[0]);
+    close(peer.fd);
+}
+
+/* Integration: RPC sync message — peer closes before answering
+ *
+ * The peer consumes the request and then closes its end, which must surface
+ * as -ECONNRESET (in-loop close event, not a teardown artefact). */
+static void test_rpc_sync_msg_peer_close(void **state)
+{
+    (void)state;
+    int fds[2];
+    assert_int_equal(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+
+    struct sync_msg_peer peer = {
+        .fd = fds[1],
+        .answer = NULL,
+        .answer_size = 0,
+        .close_after_request = 1,
+        .answered = 0,
+    };
+
+    set_recv_timeout(peer.fd, 2000);
+
+    pthread_t thread;
+    assert_int_equal(pthread_create(&thread, NULL, sync_msg_peer_thread, &peer), 0);
+
+    void *response = (void *)(intptr_t)0x1;
+    size_t response_size = 42;
+    int ret = ltiny_ev_rpc_sync_msg(fds[0], "sync", (void *)"hello", 5,
+                                    &response, &response_size, 2000);
+
+    pthread_join(thread, NULL);
+
+    assert_null(response);
+    assert_int_equal(response_size, 0);
+    assert_int_equal(ret, -ECONNRESET);
+
+    close(fds[0]);
+    close(peer.fd);
+}
+
+/* Integration: RPC sync message — fire and forget (response == NULL)
+ *
+ * No answer is expected, so the call must return 0 as soon as the request has
+ * been handed over. */
+static void test_rpc_sync_msg_fire_and_forget(void **state)
+{
+    (void)state;
+    int fds[2];
+    assert_int_equal(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+
+    int ret = ltiny_ev_rpc_sync_msg(fds[0], "noanswer", NULL, 0, NULL, NULL, 300);
+    assert_int_equal(ret, 0);
+
+    close(fds[0]);
+    close(fds[1]);
 }
 
 /* Integration: RPC send message format */
@@ -868,30 +1046,24 @@ static void test_rpc_large_answer(void **state)
     close(notify[1]);
 }
 
-/* Integration: RPC sync_msg returns -1 on connection failure
+/* Integration: RPC sync_msg reports a transport error with -EIO
  *
- * Bug: ltiny_ev_rpc_sync_msg_close_or_error_cb (libtinyrpc.c:328)
- * does `int *timeout = ltiny_ev_buf_get_user_data(ev_buf)` which
- * returns ltiny_ev_rpc_receiver*, not int*. The call to `*timeout = 1`
- * then corrupts the receiver struct. This test verifies indirect
- * behavior: sync_msg should return -1 on a broken connection without
- * crashing. */
+ * Regression test for the return value being dead code: the request cannot be
+ * written because the peer end is already closed, so the write error path
+ * (error_cb) must surface as -EIO instead of a silent success. */
 static void test_rpc_sync_msg_connection_failure(void **state)
 {
     (void)state;
     int fds[2];
     assert_int_equal(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
 
-    /* Close read end so the write end gets broken */
+    /* Close peer end so the write fails with EPIPE (SIGPIPE is ignored) */
     close(fds[0]);
 
-    /* sync_msg will try to send and get connection reset */
-    /* The timeout/error callback will corrupt receiver if bug exists */
     int ret = ltiny_ev_rpc_sync_msg(fds[1], "nonexistent", NULL, 0,
                                     NULL, NULL, 500);
 
-    /* Should return -1 (failure/timeout) not crash */
-    assert_true(ret == 0 || ret == -1);
+    assert_int_equal(ret, -EIO);
 
     close(fds[1]);
 }
@@ -912,14 +1084,16 @@ int main(void)
         cmocka_unit_test(test_rpc_echo_request_response),
         cmocka_unit_test(test_rpc_answer_handling),
         cmocka_unit_test(test_rpc_sync_msg_null_call),
-        /* test_rpc_sync_msg_timeout removed — depends on timerfd accuracy */
+        cmocka_unit_test(test_rpc_sync_msg_timeout),
+        cmocka_unit_test(test_rpc_sync_msg_success),
+        cmocka_unit_test(test_rpc_sync_msg_peer_close),
+        cmocka_unit_test(test_rpc_sync_msg_fire_and_forget),
         cmocka_unit_test(test_rpc_send_msg_format),
         cmocka_unit_test(test_rpc_send_msg_format),
         cmocka_unit_test(test_rpc_send_msg_null),
         cmocka_unit_test(test_rpc_user_data_passthrough),
         cmocka_unit_test(test_rpc_custom_handler),
         cmocka_unit_test(test_rpc_close_on_disconnect),
-        cmocka_unit_test(test_rpc_sync_msg_timeout),
         cmocka_unit_test(test_rpc_zero_size_data),
         cmocka_unit_test(test_rpc_split_size_line),
         cmocka_unit_test(test_rpc_large_request),

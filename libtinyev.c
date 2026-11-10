@@ -335,6 +335,15 @@ int ltiny_ev_next_event(struct ltiny_ev_ctx *ctx)
 
 	struct ltiny_ev *ltiny_ev = event.data.ptr;
 
+	/* Unlike the loop, next_event can be called again after a callback
+	 * marked an event for deletion (e.g. ltiny_ev_buf_close from the
+	 * close/error callback). Reap it instead of processing it with its
+	 * user data already freed. */
+	if (ltiny_ev->marked_for_deletion) {
+		ltiny_ev_del_now(ctx, ltiny_ev);
+		return polled;
+	}
+
 	/* Reset timeout timers */
 	if (event.events & (EPOLLIN | EPOLLHUP | EPOLLERR | EPOLLRDHUP))
 		if (ltiny_ev->read_timeout.fd >= 0)
@@ -357,16 +366,44 @@ void ltiny_ev_exit_loop(struct ltiny_ev_ctx *ctx)
 	ctx->terminate = 1;
 }
 
+/* True when e is the armed timerfd event of another live event: the parent's
+ * ltiny_ev_del_now() frees it (and removes it from the list), so deleting it
+ * standalone first would leave the parent with a dangling pointer. A disarmed
+ * timeout (fd == -1) was already freed and LIST_REMOVE'd by
+ * ltiny_ev_set_single_timeout, so it can't be reached from the list and the
+ * fd >= 0 check keeps this exact. */
+static int ltiny_ev_is_armed_timeout_child(struct ltiny_ev_ctx *ctx, struct ltiny_ev *e)
+{
+	struct ltiny_ev *i;
+
+	LIST_FOREACH(i, &ctx->events, events) {
+		if ((i->read_timeout.fd >= 0 && i->read_timeout.ev == e) ||
+		    (i->write_timeout.fd >= 0 && i->write_timeout.ev == e))
+			return 1;
+	}
+
+	return 0;
+}
+
 void ltiny_ev_ctx_del(struct ltiny_ev_ctx *ctx)
 {
 	if (!ctx)
 		return;
 
 	struct ltiny_ev *e, *ne;
+	int deleted;
+
 	pthread_mutex_lock(&ctx->events_mutex);
-	LIST_FOREACH_SAFE(e, &ctx->events, events, ne) {
-		ltiny_ev_del_now(ctx, e);
-	}
+	do {
+		deleted = 0;
+		LIST_FOREACH_SAFE(e, &ctx->events, events, ne) {
+			if (ltiny_ev_is_armed_timeout_child(ctx, e))
+				continue;
+			ltiny_ev_del_now(ctx, e);
+			deleted = 1;
+			break; /* the list changed; restart from the head */
+		}
+	} while (deleted);
 	pthread_mutex_unlock(&ctx->events_mutex);
 	close(ctx->epollfd);
 	free(ctx);

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <unistd.h>
 
 #include "libtinybuf.h"
 #include "libtinyrpc.h"
@@ -303,12 +304,22 @@ struct ltiny_ev_rpc_data_length {
 	size_t response_size;
 };
 
+struct ltiny_ev_rpc_sync_status {
+	int timeout;   /* 0 while in flight, else the errno of the recorded failure */
+	int answered;  /* the expected answer arrived before any failure */
+	int finished;  /* ltiny_ev_loop() returned; teardown callbacks must not record failures */
+};
+
 static void ltiny_ev_rpc_sync_ans_cb(struct ltiny_ev_ctx *ctx, struct ltiny_ev_buf *ev_buf, void *request, size_t request_size)
 {
 	if (!ctx || !ev_buf)
 		return;
 
 	struct ltiny_ev_rpc_data_length *dl = ltiny_ev_get_ctx_user_data(ctx);
+	struct ltiny_ev_rpc_sync_status *st = ltiny_ev_rpc_get_user_data(ev_buf);
+
+	if (st)
+		st->answered = 1;
 
 	if (dl) {
 		dl->response = malloc(request_size);
@@ -320,10 +331,51 @@ static void ltiny_ev_rpc_sync_ans_cb(struct ltiny_ev_ctx *ctx, struct ltiny_ev_b
 	ltiny_ev_exit_loop(ctx);
 }
 
-static void ltiny_ev_rpc_sync_msg_close_or_error_cb(struct ltiny_ev_ctx *ctx, struct ltiny_ev_buf *ev_buf)
+/* Runs in-loop on a peer close and once more during ltiny_ev_ctx_del()
+ * teardown; 'finished' keeps the teardown invocation from recording a
+ * spurious failure. */
+static void ltiny_ev_rpc_sync_msg_close_cb(struct ltiny_ev_ctx *ctx, struct ltiny_ev_buf *ev_buf)
 {
 	if (!ctx || !ev_buf)
 		return;
+
+	struct ltiny_ev_rpc_sync_status *st = ltiny_ev_rpc_get_user_data(ev_buf);
+
+	if (st && !st->finished && !st->answered && !st->timeout)
+		st->timeout = ECONNRESET;
+
+	ltiny_ev_exit_loop(ctx);
+}
+
+static void ltiny_ev_rpc_sync_msg_error_cb(struct ltiny_ev_ctx *ctx, struct ltiny_ev_buf *ev_buf)
+{
+	if (!ctx || !ev_buf)
+		return;
+
+	struct ltiny_ev_rpc_sync_status *st = ltiny_ev_rpc_get_user_data(ev_buf);
+
+	if (st && !st->finished && !st->answered && !st->timeout)
+		st->timeout = EIO;
+
+	ltiny_ev_exit_loop(ctx);
+}
+
+/* Timerfd read-timeout callback: 'ev' is the timerfd event whose user_data
+ * is the parent (buffer) event, whose user_data is the ltiny_ev_buf. */
+static void ltiny_ev_rpc_sync_msg_timeout_cb(struct ltiny_ev_ctx *ctx, struct ltiny_ev *ev, uint32_t triggered_events)
+{
+	uint64_t tmp;
+	(void)triggered_events;
+
+	if (ev)
+		read(ltiny_ev_get_fd(ev), &tmp, sizeof(tmp));
+
+	struct ltiny_ev *parent = ev ? ltiny_ev_get_user_data(ev) : NULL;
+	struct ltiny_ev_buf *ev_buf = parent ? ltiny_ev_get_user_data(parent) : NULL;
+	struct ltiny_ev_rpc_sync_status *st = ev_buf ? ltiny_ev_rpc_get_user_data(ev_buf) : NULL;
+
+	if (st && !st->answered)
+		st->timeout = ETIMEDOUT;
 
 	ltiny_ev_exit_loop(ctx);
 }
@@ -334,8 +386,8 @@ int ltiny_ev_rpc_sync_msg(int fd, const char *call, void *data, size_t data_size
 		return -1;
 
 	struct ltiny_ev_rpc_data_length dl = { 0 };
+	struct ltiny_ev_rpc_sync_status st = { 0 };
 	int ret = -1;
-
 
 	struct ltiny_ev_rpc_server *server = ltiny_ev_new_rpc_server();
 	ltiny_ev_rpc_server_register_ans(server, call, ltiny_ev_rpc_sync_ans_cb);
@@ -346,12 +398,16 @@ int ltiny_ev_rpc_sync_msg(int fd, const char *call, void *data, size_t data_size
 	else
 		ctx = ltiny_ev_ctx_new(NULL);
 
-	int timeout = 0;
-	struct ltiny_ev_buf *ev_buf = ltiny_ev_new_rpc_event(ctx, server, fd, ltiny_ev_rpc_sync_msg_close_or_error_cb, ltiny_ev_rpc_sync_msg_close_or_error_cb, &timeout);
-	if (!ev_buf)
+	struct ltiny_ev_buf *ev_buf = ltiny_ev_new_rpc_event(ctx, server, fd, ltiny_ev_rpc_sync_msg_close_cb, ltiny_ev_rpc_sync_msg_error_cb, &st);
+	if (!ev_buf) {
+		if (response)
+			*response = NULL;
+		if (response_size)
+			*response_size = 0;
 		goto out;
+	}
 
-	ltiny_ev_buf_set_timeout(ctx, ev_buf, NULL, NULL, timeout_ms, 0);
+	ltiny_ev_buf_set_timeout(ctx, ev_buf, ltiny_ev_rpc_sync_msg_timeout_cb, NULL, timeout_ms, 0);
 
 	ltiny_ev_rpc_send_msg(ctx, ev_buf, LT_EV_RPC_TYPE_REQ, (const char *)call, data, data_size);
 	/* This will make the event loop exit AFTER the first event, which
@@ -361,6 +417,7 @@ int ltiny_ev_rpc_sync_msg(int fd, const char *call, void *data, size_t data_size
 		ltiny_ev_exit_loop(ctx);
 
 	ltiny_ev_loop(ctx);
+	st.finished = 1;
 
 	if (response)
 		*response = dl.response;
@@ -368,7 +425,7 @@ int ltiny_ev_rpc_sync_msg(int fd, const char *call, void *data, size_t data_size
 	if (response_size)
 		*response_size = dl.response_size;
 
-	ret = -timeout;
+	ret = -st.timeout;
 
 out:
 	ltiny_ev_ctx_del(ctx);

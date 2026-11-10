@@ -58,6 +58,12 @@ void ltiny_ev_buf_close(struct ltiny_ev_ctx *ctx, struct ltiny_ev_buf *b)
 		return;
 	b->closed = 1;
 
+	/* Stop the underlying event: it stays registered in epoll and its
+	 * callback would dereference this freed buffer otherwise. Async
+	 * deletion (ltiny_ev_del) is required when called from inside a
+	 * callback; the loop's cleanup or ltiny_ev_ctx_del reaps it. */
+	ltiny_ev_del(ctx, b->ev);
+
 	if (b->close_cb)
 		b->close_cb(ctx, b);
 	b->user_data = NULL;
